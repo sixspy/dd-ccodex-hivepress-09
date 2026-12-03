@@ -56,6 +56,8 @@ def outbound_cut(
     kg_out: float,
     actor: str,
 ) -> dict:
+    # 前置核验只查不可变事实（存在性、证态、封存、正数），
+    # 桶余快照一律不得在锁外采信——余量校验必须在持锁事务内重读后完成（甲写法）。
     drum = store.fetchone(conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,))
     if not drum:
         raise LookupError("蜜桶不存在")
@@ -74,20 +76,42 @@ def outbound_cut(
 
     if float(kg_out) <= 0:
         raise PolicyError("扣余公斤须为正")
-    if float(kg_out) > float(drum["residual_kg"]) + 1e-9:
-        raise PolicyError("扣余超过桶内余量")
 
     lock_name = f"drum:{drum_id}"
     acquire(conn, lock_name, actor)
     try:
         require_holder(conn, lock_name, actor)
-        now = datetime.now(timezone.utc).isoformat()
-        new_residual = float(drum["residual_kg"]) - float(kg_out)
-        status = "空桶" if new_residual <= 1e-9 else "有蜜"
-        conn.execute(
-            "UPDATE drum_units SET residual_kg=?, status=?, updated_at=? WHERE id=?",
-            (max(0.0, new_residual), status, now, drum_id),
+        # 持锁后重读桶余：锁外快照可能已被并发扣减推进，禁止按旧值落表。
+        live_drum = store.fetchone(
+            conn, "SELECT * FROM drum_units WHERE id=?", (drum_id,)
         )
+        if not live_drum:
+            raise LookupError("蜜桶不存在")
+        live_residual = float(live_drum["residual_kg"])
+        if float(kg_out) > live_residual + 1e-9:
+            # 超余禁扣：校验与正式扣余落表同事务，拒写即回滚，正式区与桶余零脏增。
+            conn.rollback()
+            raise PolicyError("扣余超过桶内余量")
+
+        now = datetime.now(timezone.utc).isoformat()
+        new_residual = live_residual - float(kg_out)
+        status = "空桶" if new_residual <= 1e-9 else "有蜜"
+        # 数据库层兜底：条件 UPDATE 带余量守卫，rowcount=0 即并发下余量已被先行扣减。
+        # 即便同 actor 重入绕过应用互斥，超余也无法把桶余扣穿，正式扣余与桶余同生共死。
+        cur_upd = conn.execute(
+            """UPDATE drum_units
+               SET residual_kg = residual_kg - ?, status=?, updated_at=?
+               WHERE id=? AND residual_kg >= ? - 1e-9""",
+            (float(kg_out), status, now, drum_id, float(kg_out)),
+        )
+        if cur_upd.rowcount == 0:
+            conn.rollback()
+            raise PolicyError("扣余超过桶内余量")
+        # 以守卫 UPDATE 后的真实余量为准，杜绝按锁外/陈旧快照回写覆盖。
+        fresh = store.fetchone(
+            conn, "SELECT residual_kg FROM drum_units WHERE id=?", (drum_id,)
+        )
+        new_residual = float(fresh["residual_kg"])
         cur = conn.execute(
             """INSERT INTO outbound_cuts(cut_code, drum_id, ticket_id, kg_out, created_at, operator)
                VALUES (?,?,?,?,?,?)""",
@@ -102,6 +126,10 @@ def outbound_cut(
             {"kg_out": kg_out, "residual": new_residual},
         )
         conn.commit()
+    except Exception:
+        # 任何失败都不允许留下半写：回滚未提交的桶余/扣余/审计写入。
+        conn.rollback()
+        raise
     finally:
         release(conn, lock_name, actor)
     return get_cut(conn, cid)

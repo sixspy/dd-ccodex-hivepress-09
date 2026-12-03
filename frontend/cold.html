@@ -111,20 +111,35 @@
     };
 
     document.getElementById("cut").onclick = async () => {
+      const kgOut = Number(document.getElementById("kg_out").value);
+      const drumId = Number(document.getElementById("drum_id2").value);
+      // 桶余与扣余米同屏：提交前按所选蜜桶当前桶余拦截超余，禁止把超扣映成假绿。
+      const drum = drums.find((d) => d.id === drumId);
+      const residual = drum ? Number(drum.residual_kg) : 0;
+      if (!(kgOut > 0)) {
+        HP.toast("扣余公斤须为正", true);
+        return;
+      }
+      if (kgOut > residual + 1e-9) {
+        HP.toast(`扣余超过桶内余量：当前桶余 ${residual} kg，禁止超余出库`, true);
+        return;
+      }
       try {
         await HP.api("/api/outbound", {
           method: "POST",
           body: {
             cut_code: document.getElementById("cut_code").value.trim(),
-            drum_id: Number(document.getElementById("drum_id2").value),
+            drum_id: drumId,
             ticket_id: Number(document.getElementById("ticket_id").value),
-            kg_out: Number(document.getElementById("kg_out").value),
+            kg_out: kgOut,
           },
         });
         HP.toast("扣余完成");
         refresh();
       } catch (e) {
+        // 后端持锁事务仍可能判定超余/锁争用，失败一律红 toast，不落成功态。
         HP.toast(e.message, true);
+        refresh();
       }
     };
 

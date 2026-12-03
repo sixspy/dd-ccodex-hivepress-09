@@ -11,9 +11,11 @@ from backend import store
 def acquire(conn, lock_name: str, actor: str, ttl_seconds: int = 120) -> dict:
     now = datetime.now(timezone.utc)
     held = store.fetchone(conn, "SELECT * FROM mutex_holders WHERE lock_name=?", (lock_name,))
-    if held and held["holder"] != actor:
+    if held:
         exp = held.get("expires_at")
         if exp and datetime.fromisoformat(exp) > now:
+            # 令牌真正排他：未到期前，即便同一 actor 也禁止重入，
+            # 堵死同账号并发请求互相重入导致的双写超扣；仅 TTL 到期后允许接管自愈。
             conn.execute(
                 "INSERT INTO mutex_traces(lock_name, actor, outcome, created_at) VALUES (?,?,?,?)",
                 (lock_name, actor, "lost", now.isoformat()),
